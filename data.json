@@ -1,16 +1,42 @@
 [
   {
-    "id": "app-m1x2y3z",
-    "name": "CapCut Pro",
-    "link": "https://www.mediafire.com/file/xxxxx/capcut-pro.apk/file",
-    "status": "published",
-    "date": "2026-11-28T12:00:00.000Z"
-  },
-  {
-    "id": "app-a9b8c7d",
-    "name": "KineMaster Pro",
-    "link": "https://www.mediafire.com/file/yyyyy/kinemaster-pro.apk/file",
-    "status": "published",
-    "date": "2026-11-28T12:00:00.000Z"
+    "id": 1,
+    "app_name": "Picsart",
+    "slug": "picsart",
+    "short_description": "Picsart is a creative photo and video editing application for Android.",
+    "full_description": "Explore Picsart photo editing tools, creative effects, filters, stickers, AI features and other editing capabilities. Read the complete app information and review on Imran Editz.",
+    "features": [
+      "Photo Editing",
+      "AI Editing Tools",
+      "Filters and Effects",
+      "Stickers",
+      "Background Editing",
+      "Creative Design Tools"
+    ],
+    "requirements": "Android 8.0 or later",
+    "cover_photo_url": "",
+    "additional_screenshots_url": [
+      "",
+      "",
+      ""
+    ],
+    "google_play_store_link": "https://play.google.com/store/search?q=Picsart&c=apps",
+    "app_size": "",
+    "app_version": "",
+    "developer": "PicsArt, Inc.",
+    "update_date": "",
+    "download_link": "",
+    "seo_title": "Picsart App Review, Features & Download Information",
+    "meta_description": "Explore Picsart app features, photo editing tools, Android requirements, latest version information and official download options.",
+    "keywords": [
+      "Picsart APK Download",
+      "Picsart Pro APK",
+      "Picsart Premium Free Download",
+      "Picsart Mod APK Download",
+      "Picsart Photo Editor",
+      "Picsart App Review",
+      "Picsart Features"
+    ],
+    "status": "draft"
   }
 ]
