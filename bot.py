@@ -1,29 +1,27 @@
-
 import os
 import re
-import glob
-import uuid
 import time
 import shutil
 import logging
 import tempfile
 import threading
 
-import telebot
-import yt_dlp
-
 from pathlib import Path
 from urllib.parse import urlparse
+
+import telebot
+from telebot import types, apihelper
+import yt_dlp
 
 
 # ==========================================
 # 1. CONFIGURATION
 # ==========================================
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN environment variable missing!")
+    raise RuntimeError("BOT_TOKEN missing!")
 
 bot = telebot.TeleBot(
     BOT_TOKEN,
@@ -32,20 +30,19 @@ bot = telebot.TeleBot(
 )
 
 DOWNLOAD_DIR = Path("downloads")
+DOWNLOAD_DIR.mkdir(exist_ok=True)
 
-DOWNLOAD_DIR.mkdir(
-    parents=True,
-    exist_ok=True
-)
+MAX_SIZE = 2 * 1024 * 1024 * 1024
+MAX_HEIGHT = 2160
 
-# Telegram upload safety limit
-MAX_SIZE = 49 * 1024 * 1024
-
-MAX_HEIGHT = 720
+# Telegram Cloud Bot API upload limit
+TELEGRAM_MAX_SIZE = 49 * 1024 * 1024
 
 DOWNLOAD_TIMEOUT = 180
 
-MAX_RETRIES = 5
+pending_jobs = {}
+user_locks = {}
+manager_lock = threading.Lock()
 
 
 # ==========================================
@@ -57,20 +54,16 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
-logger = logging.getLogger("VideoBot")
+logger = logging.getLogger("ImranEditzDownloader")
 
 
 # ==========================================
-# 3. USER LOCKS
+# 3. USER LOCK
 # ==========================================
 
-user_locks = {}
-lock_manager = threading.Lock()
+def get_lock(user_id):
 
-
-def get_user_lock(user_id):
-
-    with lock_manager:
+    with manager_lock:
 
         if user_id not in user_locks:
             user_locks[user_id] = threading.Lock()
@@ -82,6 +75,16 @@ def get_user_lock(user_id):
 # 4. URL VALIDATION
 # ==========================================
 
+SUPPORTED_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "facebook.com",
+    "fb.watch",
+    "tiktok.com"
+)
+
+
 def valid_url(url):
 
     try:
@@ -91,33 +94,19 @@ def valid_url(url):
         if parsed.scheme not in ("http", "https"):
             return False
 
-        if not parsed.netloc:
-            return False
+        host = (parsed.hostname or "").lower()
 
-        return True
+        return any(
+            host == domain or host.endswith("." + domain)
+            for domain in SUPPORTED_DOMAINS
+        )
 
     except Exception:
         return False
 
 
 # ==========================================
-# 5. FILE CLEANUP
-# ==========================================
-
-def cleanup(folder):
-
-    try:
-
-        if folder and os.path.exists(folder):
-            shutil.rmtree(folder, ignore_errors=True)
-
-    except Exception:
-
-        logger.exception("Cleanup failed")
-
-
-# ==========================================
-# 6. FORMAT SIZE
+# 5. HELPERS
 # ==========================================
 
 def format_size(size):
@@ -125,257 +114,107 @@ def format_size(size):
     return f"{size / (1024 * 1024):.2f} MB"
 
 
+def cleanup(folder):
+
+    if folder and folder.exists():
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def get_files(folder):
+
+    return [
+        f for f in folder.iterdir()
+        if f.is_file()
+        and not f.name.endswith((".part", ".ytdl"))
+    ]
+
+
 # ==========================================
-# 7. GET VIDEO FORMATS
+# 6. YT-DLP OPTIONS
 # ==========================================
 
-def get_video_formats(url):
+def get_info(url):
 
     options = {
-
         "quiet": True,
         "no_warnings": True,
-
         "noplaylist": True,
-
         "socket_timeout": 30,
-
         "retries": 3,
-
         "fragment_retries": 3,
-
         "cachedir": False,
-
-        "skip_download": True,
+        "ignoreerrors": False
     }
 
     with yt_dlp.YoutubeDL(options) as ydl:
-
-        info = ydl.extract_info(
+        return ydl.extract_info(
             url,
             download=False
         )
 
-    if not info:
-        raise Exception("ভিডিওর তথ্য পাওয়া যায়নি!")
 
-    formats = info.get("formats", [])
+# ==========================================
+# 7. QUALITY MENU
+# ==========================================
 
-    candidates = []
+QUALITIES = [
+    (144, "144p"),
+    (240, "240p"),
+    (360, "360p"),
+    (480, "480p"),
+    (720, "720p"),
+    (1080, "1080p"),
+    (1440, "2K"),
+    (2160, "4K")
+]
 
-    for item in formats:
 
-        video_codec = item.get("vcodec", "none")
-        audio_codec = item.get("acodec", "none")
+def quality_keyboard(user_id):
 
-        # Separate video/audio streams বাদ
-        if video_codec == "none":
-            continue
+    keyboard = types.InlineKeyboardMarkup(row_width=2)
 
-        if audio_codec == "none":
-            continue
+    buttons = []
 
-        format_id = item.get("format_id")
+    for height, label in QUALITIES:
 
-        if not format_id:
-            continue
-
-        height = item.get("height") or 0
-
-        if height > MAX_HEIGHT:
-            continue
-
-        file_size = (
-            item.get("filesize")
-            or item.get("filesize_approx")
+        buttons.append(
+            types.InlineKeyboardButton(
+                label,
+                callback_data=f"video|{user_id}|{height}"
+            )
         )
 
-        # জানা সাইজ 49 MB-এর বেশি হলে বাদ
-        if file_size and file_size > MAX_SIZE:
-            continue
+    keyboard.add(*buttons)
 
-        candidates.append(item)
-
-    # MP4 এবং ভালো রেজোলিউশন অগ্রাধিকার
-    candidates.sort(
-        key=lambda x: (
-            x.get("height") or 0,
-            x.get("ext") == "mp4",
-            x.get("filesize") or
-            x.get("filesize_approx") or 0
-        ),
-        reverse=True
+    keyboard.add(
+        types.InlineKeyboardButton(
+            "🎵 MP3 Audio",
+            callback_data=f"audio|{user_id}|0"
+        )
     )
 
-    if not candidates:
-
-        raise Exception(
-            "৫০ MB-এর মধ্যে উপযুক্ত ভিডিও ফরম্যাট পাওয়া যায়নি।"
-        )
-
-    return candidates
+    return keyboard
 
 
 # ==========================================
-# 8. DOWNLOAD VIDEO
-# ==========================================
-
-def download_video(url, folder):
-
-    candidates = get_video_formats(url)
-
-    last_error = None
-
-    # প্রতিটি ফরম্যাট পরীক্ষা
-    for attempt, item in enumerate(
-        candidates[:MAX_RETRIES],
-        start=1
-    ):
-
-        format_id = item["format_id"]
-
-        logger.info(
-            "Trying format %s | Height %s",
-            format_id,
-            item.get("height")
-        )
-
-        # আগের attempt-এর ফাইল পরিষ্কার
-        for old_file in folder.glob("*"):
-
-            if old_file.is_file():
-
-                try:
-                    old_file.unlink()
-                except OSError:
-                    pass
-
-        options = {
-
-            "format": format_id,
-
-            "outtmpl": str(
-                folder / "video.%(ext)s"
-            ),
-
-            "quiet": True,
-
-            "no_warnings": True,
-
-            "noplaylist": True,
-
-            "socket_timeout": 30,
-
-            "retries": 3,
-
-            "fragment_retries": 3,
-
-            "overwrites": True,
-
-            "continuedl": False,
-
-            "cachedir": False,
-
-            "nopart": True,
-
-            "ignoreerrors": False,
-
-            "no_color": True,
-        }
-
-        try:
-
-            with yt_dlp.YoutubeDL(options) as ydl:
-
-                ydl.download([url])
-
-            files = [
-
-                f for f in folder.glob("*")
-
-                if f.is_file()
-
-                and not f.name.endswith(
-                    (".part", ".ytdl")
-                )
-            ]
-
-            if not files:
-
-                raise Exception(
-                    "ডাউনলোড করা ফাইল পাওয়া যায়নি!"
-                )
-
-            filename = max(
-                files,
-                key=lambda f: f.stat().st_size
-            )
-
-            actual_size = filename.stat().st_size
-
-            if actual_size <= 0:
-
-                raise Exception(
-                    "ভিডিও ফাইল খালি!"
-                )
-
-            logger.info(
-                "Downloaded size: %s",
-                format_size(actual_size)
-            )
-
-            if actual_size <= MAX_SIZE:
-
-                return filename, actual_size
-
-            logger.warning(
-                "File too large: %s",
-                format_size(actual_size)
-            )
-
-            last_error = Exception(
-                "ফাইল ৪৯ MB-এর বেশি!"
-            )
-
-        except Exception as error:
-
-            last_error = error
-
-            logger.warning(
-                "Attempt %s failed: %s",
-                attempt,
-                str(error)[:300]
-            )
-
-    raise Exception(
-        "ছোট ভিডিও ফরম্যাট পাওয়া যায়নি। "
-        + str(last_error)[:250]
-    )
-
-
-# ==========================================
-# 9. START COMMAND
+# 8. START
 # ==========================================
 
 @bot.message_handler(commands=["start"])
 def start(message):
 
-    text = (
-        "স্বাগতম! 🔥\n\n"
-        "আমার কাছে ভিডিও লিংক পাঠাও।\n\n"
-        "আমি সমর্থিত লিংক থেকে ভিডিও ডাউনলোড "
-        "করে পাঠানোর চেষ্টা করব।\n\n"
-        "সর্বোচ্চ আপলোড সাইজ: 49 MB"
-    )
-
     bot.reply_to(
         message,
-        text
+        "🔥 IMRAN EDITZ DOWNLOADER\n\n"
+        "YouTube, Facebook ও TikTok-এর "
+        "সমর্থিত ভিডিও লিংক পাঠাও।\n\n"
+        "ভিডিওর কোয়ালিটি এবং MP4 / MP3 "
+        "নিজে নির্বাচন করতে পারবে।"
     )
 
 
 # ==========================================
-# 10. HELP COMMAND
+# 9. HELP
 # ==========================================
 
 @bot.message_handler(commands=["help"])
@@ -383,183 +222,400 @@ def help_command(message):
 
     bot.reply_to(
         message,
-        "ভিডিও ডাউনলোড করতে একটি সমর্থিত "
-        "ভিডিও লিংক পাঠাও।\n\n"
-        "সর্বোচ্চ রেজোলিউশন: 720p\n"
-        "সর্বোচ্চ ফাইল সাইজ: 49 MB"
+        "📌 SUPPORTED FEATURES\n\n"
+        "Video: MP4\n"
+        "Audio: MP3\n"
+        "Quality: 144p - 4K\n"
+        "Maximum download: 2 GB\n\n"
+        "একটি সমর্থিত ভিডিও লিংক পাঠাও।"
     )
 
 
 # ==========================================
-# 11. DOWNLOAD HANDLER
+# 10. LINK HANDLER
 # ==========================================
 
 @bot.message_handler(
-    func=lambda message: (
-        bool(message.text)
-        and message.text.strip().startswith(
-            ("http://", "https://")
-        )
-    )
+    content_types=["text"],
+    func=lambda m: bool(m.text)
+    and m.text.strip().startswith(("http://", "https://"))
 )
-def download_handler(message):
+def link_handler(message):
 
+    url = message.text.strip()
     user_id = message.from_user.id
 
-    lock = get_user_lock(user_id)
-
-    if not lock.acquire(blocking=False):
+    if not valid_url(url):
 
         bot.reply_to(
             message,
-            "তোমার আগের ডাউনলোডটি চলছে। "
-            "সেটি শেষ হলে আবার চেষ্টা করো।"
+            "❌ Unsupported URL!"
         )
-
         return
 
-    status = None
+    lock = get_lock(user_id)
 
-    temp_folder = None
+    if lock.locked():
+
+        bot.reply_to(
+            message,
+            "আগের ডাউনলোড শেষ হওয়ার অপেক্ষা করো।"
+        )
+        return
+
+    status = bot.reply_to(
+        message,
+        "🔎 ভিডিওর তথ্য সংগ্রহ হচ্ছে..."
+    )
 
     try:
 
-        url = message.text.strip()
+        info = get_info(url)
 
-        if not valid_url(url):
+        if not info:
+            raise Exception("ভিডিওর তথ্য পাওয়া যায়নি।")
 
-            bot.reply_to(
-                message,
-                "সঠিক লিংক পাঠাও!"
-            )
+        title = info.get("title", "Unknown")
+        duration = info.get("duration") or 0
+        formats = info.get("formats", [])
 
-            return
+        available_heights = sorted({
+            f.get("height")
+            for f in formats
+            if f.get("height")
+            and f.get("height") <= MAX_HEIGHT
+            and f.get("vcodec") != "none"
+        })
 
-        status = bot.reply_to(
-            message,
-            "ভিডিওর তথ্য যাচাই হচ্ছে... 🔎"
+        if not available_heights:
+            raise Exception("কোনো ভিডিও কোয়ালিটি পাওয়া যায়নি।")
+
+        pending_jobs[user_id] = {
+            "url": url,
+            "title": title,
+            "chat_id": message.chat.id,
+            "message_id": status.message_id,
+            "duration": duration,
+            "heights": available_heights
+        }
+
+        minutes = int(duration // 60)
+        seconds = int(duration % 60)
+
+        text = (
+            "🎬 VIDEO INFORMATION\n\n"
+            f"📌 Title: {title[:150]}\n"
+            f"⏱ Duration: {minutes}:{seconds:02d}\n"
+            f"📺 Available: {', '.join(map(str, available_heights))}p\n\n"
+            "👇 Select your download quality:"
         )
 
-        # আলাদা Temporary Folder
-        temp_folder = Path(
+        bot.edit_message_text(
+            text,
+            message.chat.id,
+            status.message_id,
+            reply_markup=quality_keyboard(user_id)
+        )
+
+    except Exception as error:
+
+        logger.exception("Information error")
+
+        bot.edit_message_text(
+            f"❌ ভিডিওর তথ্য পাওয়া যায়নি:\n{str(error)[:250]}",
+            message.chat.id,
+            status.message_id
+        )
+
+
+# ==========================================
+# 11. DOWNLOAD FUNCTION
+# ==========================================
+
+def download_media(url, folder, mode, quality):
+
+    output = str(folder / "media.%(ext)s")
+
+    options = {
+        "outtmpl": output,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 30,
+        "retries": 5,
+        "fragment_retries": 5,
+        "continuedl": True,
+        "overwrites": True,
+        "cachedir": False,
+        "max_filesize": MAX_SIZE,
+        "ignoreerrors": False
+    }
+
+    if mode == "video":
+
+        options.update({
+            "format": (
+                f"bestvideo[height<={quality}]"
+                f"+bestaudio/"
+                f"best[height<={quality}]"
+            ),
+            "merge_output_format": "mp4"
+        })
+
+    elif mode == "audio":
+
+        options.update({
+            "format": "bestaudio/best",
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192"
+                }
+            ]
+        })
+
+    with yt_dlp.YoutubeDL(options) as ydl:
+        ydl.download([url])
+
+    files = get_files(folder)
+
+    if not files:
+        raise Exception("ডাউনলোড ফাইল পাওয়া যায়নি!")
+
+    filename = max(
+        files,
+        key=lambda f: f.stat().st_size
+    )
+
+    size = filename.stat().st_size
+
+    if size <= 0:
+        raise Exception("Empty file!")
+
+    if size > MAX_SIZE:
+        raise Exception("ফাইল 2 GB-এর বেশি!")
+
+    return filename, size
+
+
+# ==========================================
+# 12. CALLBACK HANDLER
+# ==========================================
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith(("video|", "audio|"))
+)
+def download_callback(call):
+
+    try:
+
+        mode, owner, quality = call.data.split("|")
+
+        owner = int(owner)
+        quality = int(quality)
+
+        user_id = call.from_user.id
+
+        if user_id != owner:
+            bot.answer_callback_query(
+                call.id,
+                "এটি অন্য ব্যবহারকারীর মেনু।",
+                show_alert=True
+            )
+            return
+
+        job = pending_jobs.get(user_id)
+
+        if not job:
+            bot.answer_callback_query(
+                call.id,
+                "এই মেনুর মেয়াদ শেষ হয়েছে।",
+                show_alert=True
+            )
+            return
+
+        if mode == "video":
+
+            if quality not in job["heights"]:
+                bot.answer_callback_query(
+                    call.id,
+                    "এই কোয়ালিটি উপলভ্য নয়।",
+                    show_alert=True
+                )
+                return
+
+        lock = get_lock(user_id)
+
+        if not lock.acquire(blocking=False):
+
+            bot.answer_callback_query(
+                call.id,
+                "আগের ডাউনলোড চলছে।"
+            )
+            return
+
+        bot.answer_callback_query(
+            call.id,
+            "ডাউনলোড শুরু হচ্ছে..."
+        )
+
+        threading.Thread(
+            target=process_download,
+            args=(user_id, job.copy(), mode, quality, lock),
+            daemon=True
+        ).start()
+
+    except Exception:
+
+        logger.exception("Callback error")
+
+        bot.answer_callback_query(
+            call.id,
+            "কাজটি সম্পন্ন করা যায়নি।",
+            show_alert=True
+        )
+
+
+# ==========================================
+# 13. PROCESS DOWNLOAD
+# ==========================================
+
+def process_download(user_id, job, mode, quality, lock):
+
+    chat_id = job["chat_id"]
+
+    folder = None
+
+    try:
+
+        folder = Path(
             tempfile.mkdtemp(
-                prefix="video_",
+                prefix="download_",
                 dir=str(DOWNLOAD_DIR)
             )
         )
 
-        # ডাউনলোড
+        mode_name = "MP4 Video" if mode == "video" else "MP3 Audio"
+
+        quality_name = (
+            f"{quality}p" if mode == "video"
+            else "192 kbps"
+        )
+
+        status = bot.send_message(
+            chat_id,
+            "⏳ Downloading...\n\n"
+            f"Format: {mode_name}\n"
+            f"Quality: {quality_name}"
+        )
+
+        filename, size = download_media(
+            job["url"],
+            folder,
+            mode,
+            quality
+        )
+
         bot.edit_message_text(
-            "ভিডিও ডাউনলোড হচ্ছে... ⏳",
-            message.chat.id,
+            "✅ Download completed!\n"
+            f"📦 Size: {format_size(size)}\n"
+            "📤 Preparing Telegram upload...",
+            chat_id,
             status.message_id
         )
 
-        filename, size = download_video(
-            url,
-            temp_folder
-        )
+        if size > TELEGRAM_MAX_SIZE:
 
-        # সাইজ পুনরায় যাচাই
-        if size > MAX_SIZE:
-
-            raise Exception(
-                "ভিডিওর সাইজ আপলোড সীমার বেশি!"
+            bot.send_message(
+                chat_id,
+                "⚠️ ভিডিও ডাউনলোড সম্পন্ন হয়েছে।\n\n"
+                f"ফাইল সাইজ: {format_size(size)}\n\n"
+                "কিন্তু Telegram Cloud Bot API-এর "
+                "আপলোড সীমার কারণে এই ফাইল পাঠানো যাচ্ছে না। "
+                "বড় ফাইল পাঠাতে Local Bot API Server প্রয়োজন।"
             )
+            return
 
-        bot.edit_message_text(
-            "ভিডিও প্রস্তুত! Telegram-এ পাঠানো হচ্ছে... 🚀",
-            message.chat.id,
+        with open(filename, "rb") as media:
+
+            if mode == "video":
+
+                bot.send_video(
+                    chat_id,
+                    media,
+                    caption=(
+                        f"🎬 {job['title'][:150]}\n"
+                        f"📺 Quality: {quality_name}\n"
+                        f"📦 Size: {format_size(size)}"
+                    ),
+                    supports_streaming=True,
+                    timeout=DOWNLOAD_TIMEOUT
+                )
+
+            else:
+
+                bot.send_audio(
+                    chat_id,
+                    media,
+                    caption=(
+                        f"🎵 {job['title'][:150]}\n"
+                        f"📦 Size: {format_size(size)}"
+                    ),
+                    timeout=DOWNLOAD_TIMEOUT
+                )
+
+        bot.delete_message(
+            chat_id,
             status.message_id
         )
-
-        # ভিডিও পাঠানো
-        with open(filename, "rb") as video:
-
-            bot.send_video(
-                chat_id=message.chat.id,
-                video=video,
-                caption=(
-                    "তোমার ভিডিও রেডি! 🔥\n\n"
-                    f"ফাইল সাইজ: {format_size(size)}"
-                ),
-                supports_streaming=True,
-                timeout=DOWNLOAD_TIMEOUT
-            )
 
         logger.info(
-            "Video sent successfully to user %s",
+            "Download sent successfully: %s",
             user_id
         )
 
     except Exception as error:
 
-        logger.exception(
-            "Video processing failed"
+        logger.exception("Download failed")
+
+        bot.send_message(
+            chat_id,
+            "❌ Download failed!\n\n"
+            f"Reason: {str(error)[:400]}"
         )
-
-        try:
-
-            bot.reply_to(
-                message,
-                "ভিডিও পাঠানো যায়নি! ❌\n\n"
-                f"কারণ: {str(error)[:350]}"
-            )
-
-        except Exception:
-
-            logger.exception(
-                "Could not send error message"
-            )
 
     finally:
 
-        # Temporary files delete
-        if temp_folder:
+        if folder:
+            cleanup(folder)
 
-            cleanup(temp_folder)
-
-        # Status message delete
-        if status:
-
-            try:
-
-                bot.delete_message(
-                    message.chat.id,
-                    status.message_id
-                )
-
-            except Exception:
-                pass
+        pending_jobs.pop(user_id, None)
 
         lock.release()
 
 
 # ==========================================
-# 12. OTHER TEXT HANDLER
+# 14. OTHER TEXT
 # ==========================================
 
-@bot.message_handler(
-    content_types=["text"]
-)
+@bot.message_handler(content_types=["text"])
 def other_messages(message):
 
     bot.reply_to(
         message,
-        "একটি ভিডিও লিংক পাঠাও। "
-        "ডাউনলোড করতে /start ব্যবহার করো।"
+        "একটি সঠিক YouTube, Facebook অথবা "
+        "TikTok ভিডিও লিংক পাঠাও।"
     )
 
 
 # ==========================================
-# 13. BOT START
+# 15. MAIN
 # ==========================================
 
 def main():
 
-    logger.info(
-        "Video Downloader Bot is starting..."
-    )
+    logger.info("Imran Editz Downloader Started")
 
     while True:
 
@@ -571,15 +627,15 @@ def main():
                 long_polling_timeout=30
             )
 
+        except KeyboardInterrupt:
+            break
+
         except Exception:
 
-            logger.exception(
-                "Polling connection failed"
-            )
+            logger.exception("Polling error")
 
             time.sleep(5)
 
 
 if __name__ == "__main__":
-
     main()
