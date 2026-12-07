@@ -1,1216 +1,564 @@
 
 import os
 import re
-import time
-import uuid
-import html
+import asyncio
 import logging
-import threading
-from collections import OrderedDict
-from urllib.parse import urlparse
+import tempfile
+from pathlib import Path
 
-import requests
 import telebot
-import yt_dlp
+import edge_tts
 
 from telebot import types
 
 
-# ==================================================
+# ==========================================
 # 1. CONFIGURATION
-# ==================================================
+# ==========================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-COBALT_API_URL = os.getenv("COBALT_API_URL", "").strip()
 
 if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN is missing!")
+    raise RuntimeError("BOT_TOKEN missing! Add it to GitHub Secrets.")
 
-bot = telebot.TeleBot(
-    BOT_TOKEN,
-    threaded=True,
-    num_threads=12
-)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
 
-BOT_NAME = "Imran Editz Downloader"
-VERSION = "3.0"
+BOT_NAME = "Imran Editz AI Voice"
 
-REQUEST_COOLDOWN = 8
-CACHE_TTL = 45
-MAX_CACHE = 300
-MAX_CONCURRENT = 6
-MAX_JOBS = 1000
+MAX_TEXT_LENGTH = 10000
 
-SUPPORTED_DOMAINS = {
-    "youtube.com",
-    "www.youtube.com",
-    "m.youtube.com",
-    "youtu.be",
-    "music.youtube.com",
-
-    "tiktok.com",
-    "www.tiktok.com",
-    "vm.tiktok.com",
-    "vt.tiktok.com",
-
-    "facebook.com",
-    "www.facebook.com",
-    "m.facebook.com",
-    "fb.watch",
-
-    "instagram.com",
-    "www.instagram.com",
-}
-
-
-# ==================================================
-# 2. LOGGING
-# ==================================================
+DEFAULT_SPEED = "+0%"
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
-logger = logging.getLogger("ImranEditz")
 
+# ==========================================
+# 2. VOICE SETTINGS
+# ==========================================
 
-# ==================================================
-# 3. GLOBAL STORAGE
-# ==================================================
+VOICES = {
+    "bn_male": {
+        "name": "বাংলা Male",
+        "voice": "bn-BD-PradeepNeural",
+        "language": "bn"
+    },
 
-LOCK = threading.RLock()
+    "bn_female": {
+        "name": "বাংলা Female",
+        "voice": "bn-BD-NabanitaNeural",
+        "language": "bn"
+    },
 
-CACHE = OrderedDict()
-JOBS = OrderedDict()
-USER_COOLDOWN = {}
+    "en_male": {
+        "name": "English Male",
+        "voice": "en-US-GuyNeural",
+        "language": "en"
+    },
 
-ACTIVE_REQUESTS = threading.BoundedSemaphore(
-    MAX_CONCURRENT
-)
-
-STATS = {
-    "requests": 0,
-    "success": 0,
-    "failed": 0
+    "en_female": {
+        "name": "English Female",
+        "voice": "en-US-JennyNeural",
+        "language": "en"
+    }
 }
 
 
-# ==================================================
-# 4. HTTP SESSION
-# ==================================================
+# ==========================================
+# 3. USER SETTINGS
+# ==========================================
 
-session = requests.Session()
+user_settings = {}
 
-session.headers.update({
-    "User-Agent": "ImranEditzDownloader/3.0",
-    "Accept": "application/json"
-})
 
+def get_settings(user_id):
 
-# ==================================================
-# 5. URL VALIDATION
-# ==================================================
+    if user_id not in user_settings:
 
-def validate_url(url):
-
-    try:
-
-        parsed = urlparse(url)
-
-        if parsed.scheme not in ("http", "https"):
-            return False
-
-        host = (parsed.hostname or "").lower()
-
-        if host not in SUPPORTED_DOMAINS:
-            return False
-
-        if parsed.username or parsed.password:
-            return False
-
-        return True
-
-    except Exception:
-
-        return False
-
-
-def detect_platform(url):
-
-    host = (urlparse(url).hostname or "").lower()
-
-    if "youtube" in host or host == "youtu.be":
-        return "YouTube"
-
-    if "tiktok" in host:
-        return "TikTok"
-
-    if "facebook" in host or host == "fb.watch":
-        return "Facebook"
-
-    if "instagram" in host:
-        return "Instagram"
-
-    return "Unknown"
-
-
-# ==================================================
-# 6. CACHE SYSTEM
-# ==================================================
-
-def get_cache(url):
-
-    with LOCK:
-
-        item = CACHE.get(url)
-
-        if not item:
-            return None
-
-        data, created = item
-
-        if time.time() - created > CACHE_TTL:
-
-            CACHE.pop(url, None)
-
-            return None
-
-        CACHE.move_to_end(url)
-
-        return data
-
-
-def set_cache(url, data):
-
-    with LOCK:
-
-        CACHE[url] = (
-            data,
-            time.time()
-        )
-
-        CACHE.move_to_end(url)
-
-        while len(CACHE) > MAX_CACHE:
-
-            CACHE.popitem(last=False)
-
-
-# ==================================================
-# 7. RATE LIMIT
-# ==================================================
-
-def check_cooldown(user_id):
-
-    now = time.time()
-
-    with LOCK:
-
-        previous = USER_COOLDOWN.get(
-            user_id,
-            0
-        )
-
-        remaining = REQUEST_COOLDOWN - (
-            now - previous
-        )
-
-        if remaining > 0:
-
-            return False, int(remaining) + 1
-
-        USER_COOLDOWN[user_id] = now
-
-        return True, 0
-
-
-# ==================================================
-# 8. COBALT EXTRACTION
-# ==================================================
-
-def get_from_cobalt(video_url):
-
-    if not COBALT_API_URL:
-        return None
-
-    endpoint = COBALT_API_URL.rstrip("/") + "/"
-
-    payload = {
-        "url": video_url,
-        "videoQuality": "1080",
-        "downloadMode": "auto",
-        "filenameStyle": "pretty",
-        "localProcessing": "disabled"
-    }
-
-    try:
-
-        response = session.post(
-            endpoint,
-            json=payload,
-            timeout=(8, 35)
-        )
-
-        response.raise_for_status()
-
-        data = response.json()
-
-        status = data.get("status")
-
-        if status in ("redirect", "tunnel"):
-
-            direct = data.get("url", "")
-
-            if direct.startswith("https://"):
-
-                return {
-                    "url": direct,
-                    "title": data.get(
-                        "filename",
-                        "Video"
-                    ),
-                    "thumbnail": None,
-                    "duration": None,
-                    "formats": [],
-                    "provider": "Cobalt"
-                }
-
-        if status == "picker":
-
-            picker = data.get("picker", [])
-
-            videos = [
-                item for item in picker
-                if item.get("type") in ("video", "gif")
-                and item.get("url", "").startswith("https://")
-            ]
-
-            if videos:
-
-                item = videos[0]
-
-                return {
-                    "url": item["url"],
-                    "title": "Video",
-                    "thumbnail": item.get("thumb"),
-                    "duration": None,
-                    "formats": [],
-                    "provider": "Cobalt"
-                }
-
-        if status == "error":
-
-            error = data.get("error", {})
-
-            logger.warning(
-                "Cobalt error: %s",
-                error.get("code", "unknown")
-            )
-
-    except Exception as e:
-
-        logger.warning(
-            "Cobalt failed: %s",
-            str(e)[:200]
-        )
-
-    return None
-
-
-# ==================================================
-# 9. YT-DLP EXTRACTION
-# ==================================================
-
-def get_from_ytdlp(video_url):
-
-    platform = detect_platform(video_url)
-
-    # YouTube access restrictions are respected.
-    if platform == "YouTube":
-
-        return None, "YOUTUBE_RESTRICTED"
-
-    options = {
-
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-
-        "format": "best[ext=mp4]/best",
-
-        "socket_timeout": 20,
-        "retries": 2,
-        "extractor_retries": 2,
-
-        "ignoreerrors": False
-    }
-
-    try:
-
-        with yt_dlp.YoutubeDL(options) as ydl:
-
-            info = ydl.extract_info(
-                video_url,
-                download=False
-            )
-
-            if not info:
-
-                return None, "NO_INFO"
-
-            if "entries" in info:
-
-                info = next(
-                    (
-                        item
-                        for item in info["entries"]
-                        if item
-                    ),
-                    None
-                )
-
-            if not info:
-
-                return None, "NO_INFO"
-
-            direct = info.get("url")
-
-            if not direct:
-
-                return None, "NO_URL"
-
-            formats = []
-
-            for item in info.get("formats", []):
-
-                if item.get("vcodec") == "none":
-                    continue
-
-                formats.append({
-
-                    "format_id": item.get("format_id"),
-
-                    "quality": item.get(
-                        "height"
-                    ),
-
-                    "ext": item.get(
-                        "ext"
-                    ),
-
-                    "filesize": item.get(
-                        "filesize"
-                    )
-
-                })
-
-            return {
-
-                "url": direct,
-
-                "title": info.get(
-                    "title",
-                    "Video"
-                )[:100],
-
-                "thumbnail": info.get(
-                    "thumbnail"
-                ),
-
-                "duration": info.get(
-                    "duration"
-                ),
-
-                "formats": formats,
-
-                "provider": "yt-dlp"
-
-            }, None
-
-    except Exception as e:
-
-        error = str(e).lower()
-
-        if (
-            "sign in to confirm" in error
-            or "not a bot" in error
-        ):
-
-            return None, "YOUTUBE_RESTRICTED"
-
-        logger.exception(
-            "yt-dlp extraction failed"
-        )
-
-        return None, "EXTRACTION_FAILED"
-
-
-# ==================================================
-# 10. MAIN EXTRACTION ENGINE
-# ==================================================
-
-def extract_video(url):
-
-    platform = detect_platform(url)
-
-    # YouTube: only explicitly configured
-    # authorized Cobalt access is attempted.
-    if platform == "YouTube":
-
-        if not COBALT_API_URL:
-
-            return None, "YOUTUBE_RESTRICTED"
-
-        result = get_from_cobalt(url)
-
-        if result:
-            return result, None
-
-        return None, "YOUTUBE_RESTRICTED"
-
-    # Other supported platforms
-    result = get_from_cobalt(url)
-
-    if result:
-        return result, None
-
-    result, error = get_from_ytdlp(url)
-
-    if result:
-        return result, None
-
-    return None, error
-
-
-# ==================================================
-# 11. FORMAT HELPERS
-# ==================================================
-
-def format_duration(seconds):
-
-    if not seconds:
-        return "Unknown"
-
-    seconds = int(seconds)
-
-    minutes, sec = divmod(seconds, 60)
-
-    hours, minutes = divmod(minutes, 60)
-
-    if hours:
-        return f"{hours}:{minutes:02}:{sec:02}"
-
-    return f"{minutes}:{sec:02}"
-
-
-def format_size(size):
-
-    if not size:
-        return "Unknown"
-
-    size = float(size)
-
-    if size >= 1024 ** 3:
-        return f"{size / (1024 ** 3):.2f} GB"
-
-    if size >= 1024 ** 2:
-        return f"{size / (1024 ** 2):.2f} MB"
-
-    return f"{size / 1024:.2f} KB"
-
-
-# ==================================================
-# 12. JOB MANAGEMENT
-# ==================================================
-
-def create_job(url, user_id):
-
-    job_id = uuid.uuid4().hex[:12]
-
-    with LOCK:
-
-        JOBS[job_id] = {
-
-            "url": url,
-
-            "user_id": user_id,
-
-            "created": time.time()
-
+        user_settings[user_id] = {
+            "voice": "auto",
+            "speed": "+0%"
         }
 
-        while len(JOBS) > MAX_JOBS:
-
-            JOBS.popitem(last=False)
-
-    return job_id
+    return user_settings[user_id]
 
 
-# ==================================================
-# 13. KEYBOARD
-# ==================================================
+# ==========================================
+# 4. LANGUAGE DETECTION
+# ==========================================
 
-def create_keyboard(job_id, direct, original):
+def detect_language(text):
 
-    keyboard = types.InlineKeyboardMarkup(
-        row_width=1
+    bangla_count = len(
+        re.findall(r"[\u0980-\u09FF]", text)
     )
 
-    keyboard.add(
-
-        types.InlineKeyboardButton(
-            "⬇️ Download Video",
-            url=direct
-        )
-
+    english_count = len(
+        re.findall(r"[A-Za-z]", text)
     )
 
-    keyboard.add(
+    if bangla_count > english_count:
+        return "bn"
 
-        types.InlineKeyboardButton(
-            "🌐 Original Video",
-            url=original
-        )
+    return "en"
 
+
+def split_text(text):
+
+    """
+    বাংলা ও English বাক্য আলাদা করে।
+    """
+
+    sentences = re.split(
+        r"(?<=[.!?।])\s+",
+        text.strip()
     )
 
-    keyboard.add(
+    result = []
 
-        types.InlineKeyboardButton(
-            "🔄 Refresh Download Link",
-            callback_data=f"refresh:{job_id}"
-        )
+    for sentence in sentences:
 
-    )
+        sentence = sentence.strip()
 
-    keyboard.add(
+        if not sentence:
+            continue
 
-        types.InlineKeyboardButton(
-            "ℹ️ Help",
-            callback_data="help"
-        )
+        language = detect_language(sentence)
 
-    )
+        result.append((sentence, language))
 
-    return keyboard
+    return result
 
 
-# ==================================================
-# 14. SEND VIDEO RESULT
-# ==================================================
+# ==========================================
+# 5. VOICE SELECTION
+# ==========================================
 
-def send_result(message, result, original, owner_id):
+def select_voice(user_id, language):
 
-    title = html.escape(
-        str(result.get("title", "Video"))[:100]
-    )
+    settings = get_settings(user_id)
 
-    direct = result["url"]
+    selected = settings["voice"]
 
-    thumbnail = result.get("thumbnail")
+    if selected == "auto":
 
-    duration = format_duration(
-        result.get("duration")
-    )
+        if language == "bn":
+            return VOICES["bn_female"]["voice"]
 
-    platform = detect_platform(original)
+        return VOICES["en_female"]["voice"]
 
-    provider = html.escape(
-        str(result.get("provider", "Unknown"))
-    )
+    if selected in VOICES:
 
-    job_id = create_job(
-        original,
-        owner_id
-    )
+        return VOICES[selected]["voice"]
 
-    caption = (
+    return VOICES["en_female"]["voice"]
 
-        "✅ <b>YOUR VIDEO IS READY!</b>\n\n"
 
-        f"🎬 <b>{title}</b>\n\n"
+# ==========================================
+# 6. SPEED CONVERSION
+# ==========================================
 
-        f"🌐 Platform: {platform}\n"
+def get_speed(value):
 
-        f"⏱ Duration: {duration}\n"
+    try:
 
-        f"⚙️ Engine: {provider}\n\n"
+        speed = int(value)
 
-        "👇 নিচের বাটনে চাপ দিয়ে ডাউনলোড করো।"
+        speed = max(-50, min(50, speed))
 
-    )
+        return f"{speed:+d}%"
 
-    keyboard = create_keyboard(
-        job_id,
-        direct,
-        original
-    )
+    except ValueError:
 
-    if thumbnail:
+        return "+0%"
 
-        try:
 
-            bot.send_photo(
+# ==========================================
+# 7. TEXT TO SPEECH
+# ==========================================
 
-                message.chat.id,
+async def generate_voice(
+    text,
+    user_id,
+    output_file
+):
 
-                thumbnail,
+    settings = get_settings(user_id)
 
-                caption=caption,
+    speed = settings["speed"]
 
-                reply_markup=keyboard,
+    parts = split_text(text)
 
-                parse_mode="HTML"
+    if not parts:
+        raise ValueError("No valid text found.")
 
+    audio_files = []
+
+    try:
+
+        for index, (sentence, language) in enumerate(parts):
+
+            voice = select_voice(user_id, language)
+
+            temp_file = (
+                Path(tempfile.gettempdir())
+                / f"voice_{user_id}_{index}.mp3"
             )
 
-            return
-
-        except Exception:
-
-            logger.warning(
-                "Thumbnail unavailable"
+            communicate = edge_tts.Communicate(
+                text=sentence,
+                voice=voice,
+                rate=speed
             )
 
-    bot.send_message(
+            await communicate.save(str(temp_file))
 
-        message.chat.id,
+            audio_files.append(temp_file)
 
-        caption,
+        # Combine MP3 chunks using ffmpeg
+        import subprocess
 
-        reply_markup=keyboard,
-
-        parse_mode="HTML"
-
-    )
-
-
-# ==================================================
-# 15. ERROR MESSAGES
-# ==================================================
-
-def get_error_message(error):
-
-    errors = {
-
-        "YOUTUBE_RESTRICTED": (
-            "⚠️ YouTube এই request অনুমোদন করেনি।\n\n"
-            "ভিডিওর তথ্য পাওয়া যাচ্ছে না। "
-            "অনুমোদিত access ছাড়া এই ভিডিও extract করা সম্ভব নয়।"
-        ),
-
-        "NO_INFO": (
-            "❌ ভিডিওর তথ্য পাওয়া যায়নি।"
-        ),
-
-        "NO_URL": (
-            "❌ Download URL পাওয়া যায়নি।"
-        ),
-
-        "EXTRACTION_FAILED": (
-            "❌ ভিডিও extract করা যায়নি।\n"
-            "ভিডিও private, unavailable অথবা unsupported হতে পারে।"
+        list_file = (
+            Path(tempfile.gettempdir())
+            / f"voice_list_{user_id}.txt"
         )
 
-    }
+        with open(list_file, "w", encoding="utf-8") as f:
 
-    return errors.get(
-        error,
-        "❌ Download Link তৈরি করা যায়নি। পরে আবার চেষ্টা করো।"
-    )
+            for audio in audio_files:
+
+                safe_path = str(audio).replace("'", "'\\''")
+
+                f.write(f"file '{safe_path}'\n")
+
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", str(list_file),
+                "-c", "copy",
+                str(output_file)
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE
+        )
+
+        list_file.unlink(missing_ok=True)
+
+    finally:
+
+        for audio in audio_files:
+
+            if audio.exists():
+                audio.unlink()
 
 
-# ==================================================
-# 16. START COMMAND
-# ==================================================
+# ==========================================
+# 8. START COMMAND
+# ==========================================
 
 @bot.message_handler(commands=["start"])
 def start(message):
 
-    text = (
+    keyboard = types.InlineKeyboardMarkup()
 
-        "👋 <b>Welcome to Imran Editz Downloader!</b>\n\n"
+    keyboard.row(
+        types.InlineKeyboardButton(
+            "🎙️ Voice Settings",
+            callback_data="settings"
+        )
+    )
 
-        "🎬 <b>Supported Platforms</b>\n"
-
-        "• YouTube\n"
-        "• TikTok\n"
-        "• Facebook\n"
-        "• Instagram\n\n"
-
-        "🔗 শুধু ভিডিও লিংক পাঠাও।\n\n"
-
-        "✨ <b>Features</b>\n"
-
-        "• Download Link\n"
-        "• Thumbnail Preview\n"
-        "• Video Information\n"
-        "• Refresh Link\n"
-        "• Automatic Cache\n"
-        "• Fast Processing\n\n"
-
-        "⚡ Version 3.0 Premium"
-
+    keyboard.row(
+        types.InlineKeyboardButton(
+            "ℹ️ Help",
+            callback_data="help"
+        )
     )
 
     bot.reply_to(
         message,
-        text,
-        parse_mode="HTML"
+        (
+            "🎙️ Welcome to Imran Editz AI Voice!\n\n"
+            "আমি তোমার Text-কে Natural AI Voice-এ "
+            "রূপান্তর করে MP3 তৈরি করতে পারি।\n\n"
+            "বাংলা অথবা English Text পাঠাও।"
+        ),
+        reply_markup=keyboard
     )
 
 
-# ==================================================
-# 17. HELP COMMAND
-# ==================================================
+# ==========================================
+# 9. HELP COMMAND
+# ==========================================
 
 @bot.message_handler(commands=["help"])
 def help_command(message):
 
-    text = (
+    bot.reply_to(
+        message,
+        (
+            "📚 AI Voice Bot Help\n\n"
+            "1. আমাকে যেকোনো Text পাঠাও।\n"
+            "2. আমি ভাষা শনাক্ত করব।\n"
+            "3. AI Voice তৈরি করব।\n"
+            "4. MP3 পাঠিয়ে দেব।\n\n"
+            "Commands:\n"
+            "/start - Start Bot\n"
+            "/help - Help\n"
+            "/voices - Voice List\n"
+            "/speed - Speed Settings\n\n"
+            "Maximum text: 10000 characters"
+        )
+    )
 
-        "📖 <b>HOW TO USE</b>\n\n"
 
-        "1. ভিডিওর লিংক কপি করো।\n"
+# ==========================================
+# 10. VOICE LIST
+# ==========================================
 
-        "2. বটে পাঠাও।\n"
+@bot.message_handler(commands=["voices"])
+def voice_command(message):
 
-        "3. Processing শেষ হওয়া পর্যন্ত অপেক্ষা করো।\n"
+    keyboard = types.InlineKeyboardMarkup()
 
-        "4. Download Video বাটনে চাপ দাও।\n\n"
+    keyboard.row(
+        types.InlineKeyboardButton(
+            "🇧🇩 বাংলা Male",
+            callback_data="voice_bn_male"
+        ),
+        types.InlineKeyboardButton(
+            "🇧🇩 বাংলা Female",
+            callback_data="voice_bn_female"
+        )
+    )
 
-        "🔄 Link কাজ না করলে Refresh ব্যবহার করো।\n\n"
+    keyboard.row(
+        types.InlineKeyboardButton(
+            "🇺🇸 English Male",
+            callback_data="voice_en_male"
+        ),
+        types.InlineKeyboardButton(
+            "🇺🇸 English Female",
+            callback_data="voice_en_female"
+        )
+    )
 
-        "⚠️ Platform restrictions প্রযোজ্য।"
-
+    keyboard.row(
+        types.InlineKeyboardButton(
+            "🤖 Auto Detect",
+            callback_data="voice_auto"
+        )
     )
 
     bot.reply_to(
         message,
-        text,
-        parse_mode="HTML"
+        "🎙️ Select Your AI Voice:",
+        reply_markup=keyboard
     )
 
 
-# ==================================================
-# 18. ABOUT COMMAND
-# ==================================================
+# ==========================================
+# 11. SPEED COMMAND
+# ==========================================
 
-@bot.message_handler(commands=["about"])
-def about(message):
+@bot.message_handler(commands=["speed"])
+def speed_command(message):
 
-    bot.reply_to(
+    keyboard = types.InlineKeyboardMarkup()
 
-        message,
+    speeds = [
+        ("Slow -20%", "-20"),
+        ("Normal 0%", "0"),
+        ("Fast +20%", "20")
+    ]
 
-        f"✨ <b>{BOT_NAME}</b>\n\n"
-        f"Version: {VERSION}\n"
-        "Mode: Link Only\n"
-        "Engine: Cobalt + yt-dlp\n"
-        "Interface: Telegram Inline Keyboard\n\n"
-        "Developed by Imran Editz.",
+    for name, value in speeds:
 
-        parse_mode="HTML"
-
-    )
-
-
-# ==================================================
-# 19. STATUS COMMAND
-# ==================================================
-
-@bot.message_handler(commands=["status"])
-def status_command(message):
-
-    with LOCK:
-
-        requests_count = STATS["requests"]
-
-        success = STATS["success"]
-
-        failed = STATS["failed"]
-
-        cache_count = len(CACHE)
-
-    text = (
-
-        "📊 <b>BOT STATUS</b>\n\n"
-
-        "🟢 Bot: Online\n"
-
-        f"📨 Requests: {requests_count}\n"
-
-        f"✅ Success: {success}\n"
-
-        f"❌ Failed: {failed}\n"
-
-        f"💾 Cache: {cache_count}\n"
-
-        f"⚙️ Concurrent Limit: {MAX_CONCURRENT}"
-
-    )
+        keyboard.add(
+            types.InlineKeyboardButton(
+                name,
+                callback_data=f"speed_{value}"
+            )
+        )
 
     bot.reply_to(
         message,
-        text,
-        parse_mode="HTML"
+        "⚡ Select Voice Speed:",
+        reply_markup=keyboard
     )
 
 
-# ==================================================
-# 20. CALLBACK HANDLER
-# ==================================================
+# ==========================================
+# 12. CALLBACK HANDLER
+# ==========================================
 
-@bot.callback_query_handler(
-    func=lambda call: True
-)
+@bot.callback_query_handler(func=lambda call: True)
 def callback_handler(call):
 
-    if call.data == "help":
+    user_id = call.from_user.id
 
-        bot.answer_callback_query(
-            call.id,
-            "ভিডিও লিংক পাঠিয়ে Download শুরু করো।"
+    settings = get_settings(user_id)
+
+    data = call.data
+
+    if data == "settings":
+
+        bot.answer_callback_query(call.id)
+
+        bot.send_message(
+            call.message.chat.id,
+            "🎙️ Voice: /voices\n⚡ Speed: /speed"
         )
 
         return
 
-    if not call.data.startswith("refresh:"):
-        return
+    if data == "help":
 
-    job_id = call.data.split(":", 1)[1]
+        bot.answer_callback_query(call.id)
 
-    with LOCK:
-
-        job = JOBS.get(job_id)
-
-    if not job:
-
-        bot.answer_callback_query(
-
-            call.id,
-
-            "Session expired. নতুন লিংক পাঠাও।",
-
-            show_alert=True
-
+        bot.send_message(
+            call.message.chat.id,
+            "টেক্সট পাঠাও, আমি MP3 তৈরি করে দেব।"
         )
 
         return
 
-    if job["user_id"] != call.from_user.id:
+    if data.startswith("voice_"):
 
-        bot.answer_callback_query(
+        selected = data.replace("voice_", "")
 
-            call.id,
+        if selected == "auto" or selected in VOICES:
 
-            "এই বাটনটি অন্য ইউজারের জন্য।",
+            settings["voice"] = selected
 
-            show_alert=True
-
-        )
-
-        return
-
-    if time.time() - job["created"] > 1800:
-
-        bot.answer_callback_query(
-
-            call.id,
-
-            "Session expired. নতুন লিংক পাঠাও।",
-
-            show_alert=True
-
-        )
-
-        return
-
-    bot.answer_callback_query(
-        call.id,
-        "নতুন লিংক তৈরি হচ্ছে..."
-    )
-
-    try:
-
-        process_url(
-
-            call.message,
-
-            job["url"],
-
-            force_refresh=True,
-
-            requester_id=call.from_user.id
-
-        )
-
-    except Exception:
-
-        logger.exception(
-            "Refresh failed"
-        )
-
-
-# ==================================================
-# 21. MAIN PROCESSOR
-# ==================================================
-
-def process_url(
-    message,
-    url,
-    force_refresh=False,
-    requester_id=None
-):
-
-    if not validate_url(url):
-
-        bot.reply_to(
-
-            message,
-
-            "❌ সঠিক ও সমর্থিত ভিডিও লিংক পাঠাও।"
-
-        )
-
-        return
-
-    user_id = requester_id or message.from_user.id
-
-    allowed, remaining = check_cooldown(
-        user_id
-    )
-
-    if not allowed:
-
-        bot.reply_to(
-
-            message,
-
-            f"⏳ {remaining} সেকেন্ড অপেক্ষা করো।"
-
-        )
-
-        return
-
-    with LOCK:
-
-        STATS["requests"] += 1
-
-    status = bot.reply_to(
-
-        message,
-
-        "⏳ <b>Processing Your Video...</b>\n\n"
-        "🔍 Checking video source...",
-
-        parse_mode="HTML"
-
-    )
-
-    acquired = ACTIVE_REQUESTS.acquire(
-        timeout=3
-    )
-
-    if not acquired:
-
-        bot.edit_message_text(
-
-            "⚠️ Server busy. পরে আবার চেষ্টা করো।",
-
-            message.chat.id,
-
-            status.message_id
-
-        )
-
-        return
-
-    try:
-
-        cached = (
-            None
-            if force_refresh
-            else get_cache(url)
-        )
-
-        if cached:
-
-            result = cached
-
-            logger.info("Cache hit")
-
-        else:
-
-            bot.edit_message_text(
-
-                "⚙️ Extracting video information...",
-
-                message.chat.id,
-
-                status.message_id
-
+            bot.answer_callback_query(
+                call.id,
+                "Voice updated successfully!"
             )
 
-            result, error = extract_video(url)
-
-            if not result:
-
-                with LOCK:
-
-                    STATS["failed"] += 1
-
-                bot.edit_message_text(
-
-                    get_error_message(error),
-
-                    message.chat.id,
-
-                    status.message_id
-
-                )
-
-                return
-
-            set_cache(
-                url,
-                result
+            bot.send_message(
+                call.message.chat.id,
+                f"🎙️ Selected Voice: {selected}"
             )
 
-        bot.delete_message(
+        return
 
-            message.chat.id,
+    if data.startswith("speed_"):
 
-            status.message_id
+        speed = data.replace("speed_", "")
 
+        settings["speed"] = get_speed(speed)
+
+        bot.answer_callback_query(
+            call.id,
+            "Speed updated!"
         )
 
-        with LOCK:
-
-            STATS["success"] += 1
-
-        send_result(
-
-            message,
-
-            result,
-
-            url,
-
-            user_id
-
+        bot.send_message(
+            call.message.chat.id,
+            f"⚡ New Speed: {settings['speed']}"
         )
 
-    except Exception:
 
-        logger.exception(
-            "Processing error"
-        )
-
-        with LOCK:
-
-            STATS["failed"] += 1
-
-        try:
-
-            bot.edit_message_text(
-
-                "❌ Server error হয়েছে। পরে আবার চেষ্টা করো।",
-
-                message.chat.id,
-
-                status.message_id
-
-            )
-
-        except Exception:
-
-            pass
-
-    finally:
-
-        ACTIVE_REQUESTS.release()
-
-
-# ==================================================
-# 22. MESSAGE HANDLER
-# ==================================================
+# ==========================================
+# 13. TEXT HANDLER
+# ==========================================
 
 @bot.message_handler(
-    content_types=["text"]
+    content_types=["text"],
+    func=lambda message: not message.text.startswith("/")
 )
-def handle_message(message):
+def text_handler(message):
 
-    text = (message.text or "").strip()
+    user_id = message.from_user.id
+
+    text = message.text.strip()
 
     if not text:
         return
 
-    match = re.search(
-        r"https?://[^\s]+",
-        text
-    )
-
-    if not match:
+    if len(text) > MAX_TEXT_LENGTH:
 
         bot.reply_to(
             message,
-            "🔗 একটি ভিডিও URL পাঠাও।"
+            f"❌ Maximum {MAX_TEXT_LENGTH} characters allowed."
         )
 
         return
 
-    url = match.group(0).rstrip(
-        ".,!?)\"]'"
-    )
-
-    process_url(
+    status = bot.reply_to(
         message,
-        url
-    )
-
-
-# ==================================================
-# 23. START BOT
-# ==================================================
-
-if __name__ == "__main__":
-
-    logger.info(
-        "%s v%s starting...",
-        BOT_NAME,
-        VERSION
-    )
-
-    logger.info(
-        "Cobalt: %s",
-        "Enabled" if COBALT_API_URL else "Disabled"
+        "⏳ AI Voice তৈরি হচ্ছে...\nPlease wait."
     )
 
     try:
 
-        bot.infinity_polling(
+        with tempfile.TemporaryDirectory() as temp_dir:
 
-            skip_pending=True,
+            output_file = Path(temp_dir) / "imran_ai_voice.mp3"
 
-            timeout=30,
+            asyncio.run(
+                generate_voice(
+                    text,
+                    user_id,
+                    output_file
+                )
+            )
 
-            long_polling_timeout=30
+            with open(output_file, "rb") as audio:
 
+                bot.send_audio(
+                    message.chat.id,
+                    audio,
+                    title="Imran Editz AI Voice",
+                    performer="Imran Editz",
+                    reply_to_message_id=message.message_id,
+                    timeout=120
+                )
+
+        bot.delete_message(
+            message.chat.id,
+            status.message_id
         )
 
-    except KeyboardInterrupt:
+    except Exception as error:
 
-        logger.info(
-            "Bot stopped manually."
+        logging.exception("TTS generation failed")
+
+        bot.edit_message_text(
+            (
+                "❌ Voice তৈরি করা যায়নি।\n\n"
+                "সম্ভাব্য কারণ:\n"
+                "• Internet connection সমস্যা\n"
+                "• Voice service unavailable\n"
+                "• FFmpeg পাওয়া যায়নি\n\n"
+                "Error: " + str(error)[:300]
+            ),
+            message.chat.id,
+            status.message_id
         )
 
-    except Exception:
 
-        logger.exception(
-            "Bot crashed."
-        )
+# ==========================================
+# 14. BOT RUN
+# ==========================================
 
-        raise
+if __name__ == "__main__":
+
+    logging.info("%s started!", BOT_NAME)
+
+    print("=" * 40)
+    print(" IMRAN EDITZ AI VOICE BOT ")
+    print("=" * 40)
+
+    bot.infinity_polling(
+        skip_pending=True,
+        timeout=30,
+        long_polling_timeout=30
+    )
