@@ -1,19 +1,21 @@
-name: Imran Editz Downloader
+
+name: Imran Editz AI Voice Bot
 
 on:
   workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: imran-editz-downloader
-  cancel-in-progress: true
+  push:
+    paths:
+      - "ai-voice-bot/**"
+      - ".github/workflows/voice-bot.yml"
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 350
+
+    defaults:
+      run:
+        working-directory: ai-voice-bot
 
     steps:
       - name: Checkout Repository
@@ -24,15 +26,18 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install Requirements
-        working-directory: downloader
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Python Requirements
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Start Telegram Bot
-        working-directory: downloader
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          COBALT_API_URL: ${{ secrets.COBALT_API_URL }}
-        run: python bot.py
+        run: |
+          python bot.py
